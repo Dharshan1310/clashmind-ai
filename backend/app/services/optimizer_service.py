@@ -115,7 +115,8 @@ def _solve_with_ortools(
     players: List[Player],
     opponents: List[Opponent],
     edges: List[CandidateEdge],
-    attacks_per_member: int,
+    player_caps: Dict[int, int],
+    opp_caps: Dict[int, int],
 ) -> Tuple[List[CandidateEdge], str, float]:
     """Solve War Allocation using Google OR-Tools CP-SAT integer programming."""
     model = cp_model.CpModel()
@@ -129,15 +130,14 @@ def _solve_with_ortools(
 
     # Constraint 1: Player attack capacity
     for p in players:
-        cap = min(p.attacks_available, attacks_per_member)
+        cap = max(0, player_caps.get(p.id, 0))
         p_vars = [x[(p.id, o.id)] for o in opponents if (p.id, o.id) in x]
         if p_vars:
             model.Add(sum(p_vars) <= cap)
 
     # Constraint 2: Opponent max planned attacks (0 if 3-starred, 1 if 2-starred, up to 2 otherwise)
     for o in opponents:
-        remaining = 3 - o.stars_earned_against
-        max_hits = 0 if remaining <= 0 else (1 if remaining == 1 else 2)
+        max_hits = max(0, opp_caps.get(o.id, 0))
         o_vars = [x[(p.id, o.id)] for p in players if (p.id, o.id) in x]
         if o_vars:
             model.Add(sum(o_vars) <= max_hits)
@@ -166,14 +166,12 @@ def _solve_deterministic_heuristic(
     players: List[Player],
     opponents: List[Opponent],
     edges: List[CandidateEdge],
-    attacks_per_member: int,
+    player_caps: Dict[int, int],
+    opp_caps: Dict[int, int],
 ) -> Tuple[List[CandidateEdge], str, float]:
     """Deterministic greedy heuristic fallback (non-random, clearly labeled heuristic)."""
-    player_remaining = {p.id: min(p.attacks_available, attacks_per_member) for p in players}
-    opp_remaining = {
-        o.id: (0 if o.stars_earned_against >= 3 else (1 if o.stars_earned_against == 2 else 2))
-        for o in opponents
-    }
+    player_remaining = {p.id: max(0, player_caps.get(p.id, 0)) for p in players}
+    opp_remaining = {o.id: max(0, opp_caps.get(o.id, 0)) for o in opponents}
 
     sorted_edges = sorted(
         edges,
@@ -198,16 +196,17 @@ def _solve_deterministic_heuristic(
 
 def validate_assignments(
     assignments: List[CandidateEdge],
-    players: List[Player],
-    opponents: List[Opponent],
-    attacks_per_member: int,
+    player_caps: Dict[int, int],
+    opp_caps: Dict[int, int],
+    max_th_gap_up: int = 2,
+    preserved_pairs: Optional[set] = None,
 ) -> Tuple[bool, List[str]]:
-    """Verify no duplicate (player, opponent) pairs and attack caps are respected."""
+    """Independently verify duplicate-prevention, player/target capacities, and TH gap constraints."""
     notes: List[str] = []
     valid = True
-    seen_pairs = set()
+    seen_pairs = set(preserved_pairs or set())
     player_counts: Dict[int, int] = {}
-    player_caps = {p.id: min(p.attacks_available, attacks_per_member) for p in players}
+    opp_counts: Dict[int, int] = {}
 
     for a in assignments:
         pair = (a.player.id, a.opponent.id)
@@ -216,14 +215,27 @@ def validate_assignments(
             notes.append(f"Duplicate assignment detected for player {a.player.name} -> {a.opponent.name}.")
         seen_pairs.add(pair)
         player_counts[a.player.id] = player_counts.get(a.player.id, 0) + 1
+        opp_counts[a.opponent.id] = opp_counts.get(a.opponent.id, 0) + 1
+
+        if a.opponent.town_hall_level - a.player.town_hall_level > max_th_gap_up:
+            valid = False
+            notes.append(
+                f"TH gap violation: {a.player.name} (TH{a.player.town_hall_level}) -> "
+                f"{a.opponent.name} (TH{a.opponent.town_hall_level}) exceeds max_th_gap_up={max_th_gap_up}."
+            )
 
     for pid, count in player_counts.items():
         if count > player_caps.get(pid, 0):
             valid = False
             notes.append(f"Player id {pid} exceeded available attacks ({count} > {player_caps.get(pid, 0)}).")
 
+    for oid, count in opp_counts.items():
+        if count > opp_caps.get(oid, 0):
+            valid = False
+            notes.append(f"Opponent id {oid} exceeded target capacity ({count} > {opp_caps.get(oid, 0)}).")
+
     if valid:
-        notes.append("All capacity, Town Hall gap, and duplicate-prevention constraints satisfied.")
+        notes.append("All capacity, target-limit, Town Hall gap, and duplicate-prevention constraints satisfied.")
     return valid, notes
 
 
@@ -254,15 +266,61 @@ def run_war_optimization(
     if not opponents:
         raise ValidationError("No unstarred enemy targets found for this war.")
 
+    for key, val in request.manual_probability_overrides.items():
+        if not (0.0 <= float(val) <= 1.0):
+            raise ValidationError(
+                f"Invalid manual probability override '{key}={val}': must be between 0.0 and 1.0."
+            )
+
     historical_outcomes = (
         db.query(AttackOutcome)
         .filter(AttackOutcome.player_id.in_([p.id for p in players]))
         .all()
     )
 
+    # Preserve manual overrides and already-executed attacks
+    preserved_assignments = (
+        db.query(AttackAssignment)
+        .filter(
+            AttackAssignment.war_id == war.id,
+            AttackAssignment.status != "cancelled",
+            (AttackAssignment.is_manual_override.is_(True)) | (AttackAssignment.status == "executed"),
+        )
+        .all()
+    )
+    preserved_pairs = {(a.player_id, a.opponent_id) for a in preserved_assignments}
+
+    manual_planned_player_counts: Dict[int, int] = {}
+    manual_planned_opp_counts: Dict[int, int] = {}
+    preserved_player_order: Dict[int, int] = {}
+    for a in preserved_assignments:
+        preserved_player_order[a.player_id] = max(preserved_player_order.get(a.player_id, 0), a.attack_order)
+        if a.status == "planned":
+            manual_planned_player_counts[a.player_id] = manual_planned_player_counts.get(a.player_id, 0) + 1
+            manual_planned_opp_counts[a.opponent_id] = manual_planned_opp_counts.get(a.opponent_id, 0) + 1
+
+    player_caps = {
+        p.id: max(0, min(p.attacks_available, war.attacks_per_member) - manual_planned_player_counts.get(p.id, 0))
+        for p in players
+    }
+    opp_caps = {
+        o.id: max(
+            0,
+            (0 if o.stars_earned_against >= 3 else (1 if o.stars_earned_against == 2 else 2))
+            - manual_planned_opp_counts.get(o.id, 0),
+        )
+        for o in opponents
+    }
+
     edges: List[CandidateEdge] = []
     for p in players:
+        if player_caps.get(p.id, 0) <= 0:
+            continue
         for o in opponents:
+            if opp_caps.get(o.id, 0) <= 0:
+                continue
+            if (p.id, o.id) in preserved_pairs:
+                continue
             if o.town_hall_level - p.town_hall_level > request.max_th_gap_up:
                 continue
             exp_stars, prob, prob_src, score, reason = estimate_matchup(
@@ -287,31 +345,40 @@ def run_war_optimization(
 
     if not edges:
         raise ValidationError(
-            "No feasible player-to-target matchups satisfy the configured max_th_gap_up constraint."
+            "No feasible player-to-target matchups satisfy the configured constraints and remaining capacities."
         )
 
     if request.prefer_heuristic_fallback:
         selected, status_str, total_score = _solve_deterministic_heuristic(
-            players, opponents, edges, war.attacks_per_member
+            players, opponents, edges, player_caps, opp_caps
         )
         solver_used = "deterministic_heuristic"
     else:
         selected, status_str, total_score = _solve_with_ortools(
-            players, opponents, edges, war.attacks_per_member
+            players, opponents, edges, player_caps, opp_caps
         )
         solver_used = "ortools_cpsat"
         if status_str == "infeasible":
             selected, status_str, total_score = _solve_deterministic_heuristic(
-                players, opponents, edges, war.attacks_per_member
+                players, opponents, edges, player_caps, opp_caps
             )
             solver_used = "deterministic_heuristic"
 
     constraints_valid, constraint_notes = validate_assignments(
-        selected, players, opponents, war.attacks_per_member
+        selected,
+        player_caps=player_caps,
+        opp_caps=opp_caps,
+        max_th_gap_up=request.max_th_gap_up,
+        preserved_pairs=preserved_pairs,
     )
+    if not constraints_valid:
+        raise ValidationError(
+            "Optimizer output failed independent constraint validation.",
+            details={"violations": constraint_notes},
+        )
 
     assigned_player_counts: Dict[int, int] = {}
-    assigned_opp_ids = set()
+    assigned_opp_ids = {a.opponent_id for a in preserved_assignments if a.status == "planned"}
     for e in selected:
         assigned_player_counts[e.player.id] = assigned_player_counts.get(e.player.id, 0) + 1
         assigned_opp_ids.add(e.opponent.id)
@@ -321,11 +388,10 @@ def run_war_optimization(
             "player_id": p.id,
             "name": p.name,
             "town_hall_level": p.town_hall_level,
-            "remaining_attacks": min(p.attacks_available, war.attacks_per_member)
-            - assigned_player_counts.get(p.id, 0),
+            "remaining_attacks": player_caps.get(p.id, 0) - assigned_player_counts.get(p.id, 0),
         }
         for p in players
-        if min(p.attacks_available, war.attacks_per_member) - assigned_player_counts.get(p.id, 0) > 0
+        if player_caps.get(p.id, 0) - assigned_player_counts.get(p.id, 0) > 0
     ]
     unassigned_targets = [
         {
@@ -360,17 +426,10 @@ def run_war_optimization(
     db.add(opt_run)
     db.flush()
 
-    player_order_counter: Dict[int, int] = {}
-    # Avoid duplicating any existing manual override pair
-    existing_manual_pairs = {
-        (a.player_id, a.opponent_id)
-        for a in db.query(AttackAssignment)
-        .filter(AttackAssignment.war_id == war.id, AttackAssignment.is_manual_override.is_(True))
-        .all()
-    }
+    player_order_counter: Dict[int, int] = dict(preserved_player_order)
 
     for e in sorted(selected, key=lambda item: (item.opponent.map_position, -item.score)):
-        if (e.player.id, e.opponent.id) in existing_manual_pairs:
+        if (e.player.id, e.opponent.id) in preserved_pairs:
             continue
         player_order_counter[e.player.id] = player_order_counter.get(e.player.id, 0) + 1
         db.add(

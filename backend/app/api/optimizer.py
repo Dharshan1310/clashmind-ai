@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_current_user, require_leader_or_coleader
 from app.core.exceptions import ConflictError, NotFoundError, ValidationError
 from app.db.database import get_db
-from app.db.models import AttackAssignment, OptimizationRun, Opponent, Player, User, War
+from app.db.models import AttackAssignment, AttackOutcome, OptimizationRun, Opponent, Player, User, War
 from app.schemas.optimizer import (
     AssignmentCreateRequest,
     AssignmentResponse,
@@ -168,10 +168,31 @@ def create_manual_assignment(
     if existing_count >= min(player.attacks_available, war.attacks_per_member):
         raise ValidationError("Player has reached their maximum available attacks for this war.")
 
+    opp_max_hits = 0 if opp.stars_earned_against >= 3 else (1 if opp.stars_earned_against == 2 else 2)
+    opp_existing_count = (
+        db.query(AttackAssignment)
+        .filter(
+            AttackAssignment.war_id == war_id,
+            AttackAssignment.opponent_id == payload.opponent_id,
+            AttackAssignment.status == "planned",
+        )
+        .count()
+    )
+    if opp_existing_count >= opp_max_hits:
+        raise ValidationError(
+            f"Target #{opp.map_position} ({opp.name}) has reached its maximum planned attack capacity ({opp_max_hits})."
+        )
+
+    historical_outcomes = (
+        db.query(AttackOutcome)
+        .filter(AttackOutcome.player_id == player.id)
+        .all()
+    )
+
     exp_stars, prob, prob_src, score, auto_reason = estimate_matchup(
         player=player,
         opponent=opp,
-        historical_outcomes=[],
+        historical_outcomes=historical_outcomes,
         objective_mode=war.objective,
         risk_preference=war.risk_preference,
         manual_overrides={},
@@ -206,6 +227,9 @@ def update_assignment(
     if not assignment:
         raise NotFoundError("AttackAssignment", assignment_id)
 
+    if assignment.status == "executed" and payload.opponent_id is not None and payload.opponent_id != assignment.opponent_id:
+        raise ValidationError("Executed attacks cannot be reassigned to a different target.")
+
     if payload.opponent_id is not None and payload.opponent_id != assignment.opponent_id:
         opp = (
             db.query(Opponent)
@@ -214,6 +238,21 @@ def update_assignment(
         )
         if not opp:
             raise NotFoundError("Opponent", payload.opponent_id)
+        opp_max_hits = 0 if opp.stars_earned_against >= 3 else (1 if opp.stars_earned_against == 2 else 2)
+        opp_existing_count = (
+            db.query(AttackAssignment)
+            .filter(
+                AttackAssignment.war_id == assignment.war_id,
+                AttackAssignment.opponent_id == payload.opponent_id,
+                AttackAssignment.status == "planned",
+                AttackAssignment.id != assignment.id,
+            )
+            .count()
+        )
+        if opp_existing_count >= opp_max_hits:
+            raise ValidationError(
+                f"Target #{opp.map_position} ({opp.name}) has reached its maximum planned attack capacity ({opp_max_hits})."
+            )
         dup = (
             db.query(AttackAssignment)
             .filter(
@@ -230,10 +269,15 @@ def update_assignment(
         player = db.query(Player).filter(Player.id == assignment.player_id).first()
         war = db.query(War).filter(War.id == assignment.war_id).first()
         if player and war:
+            historical_outcomes = (
+                db.query(AttackOutcome)
+                .filter(AttackOutcome.player_id == player.id)
+                .all()
+            )
             exp_stars, prob, prob_src, score, auto_reason = estimate_matchup(
                 player=player,
                 opponent=opp,
-                historical_outcomes=[],
+                historical_outcomes=historical_outcomes,
                 objective_mode=war.objective,
                 risk_preference=war.risk_preference,
                 manual_overrides={},

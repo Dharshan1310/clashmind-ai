@@ -102,3 +102,62 @@ def test_data_survives_app_restart(tmp_path):
         assert clans[0]["name"] == "PersistClan"
 
     engine.dispose()
+
+
+def test_manual_assignment_target_capacity_and_executed_guard(client, leader_headers):
+    clan = client.post(
+        "/api/v1/clans",
+        json={"name": "Guard Clan", "tag": "#GRD01", "clan_level": 12},
+        headers=leader_headers,
+    ).json()
+    p1 = client.post(
+        f"/api/v1/clans/{clan['id']}/players",
+        json={"name": "P1", "player_tag": "#GP1", "town_hall_level": 15},
+        headers=leader_headers,
+    ).json()
+    war = client.post(
+        "/api/v1/wars",
+        json={"clan_id": clan["id"], "opponent_clan_name": "GuardEnemy", "war_size": 5},
+        headers=leader_headers,
+    ).json()
+    o1 = client.post(
+        f"/api/v1/wars/{war['id']}/opponents",
+        json={"map_position": 1, "name": "DoneTarget", "town_hall_level": 15, "stars_earned_against": 3},
+        headers=leader_headers,
+    ).json()
+    o2 = client.post(
+        f"/api/v1/wars/{war['id']}/opponents",
+        json={"map_position": 2, "name": "OpenTarget", "town_hall_level": 15, "stars_earned_against": 0},
+        headers=leader_headers,
+    ).json()
+
+    # Assigning to a 3-starred target must fail with 422
+    res_full = client.post(
+        f"/api/v1/wars/{war['id']}/assignments",
+        json={"player_id": p1["id"], "opponent_id": o1["id"], "attack_order": 1},
+        headers=leader_headers,
+    )
+    assert res_full.status_code == 422
+
+    # Valid assignment -> mark executed -> attempt to reassign target must fail with 422
+    created = client.post(
+        f"/api/v1/wars/{war['id']}/assignments",
+        json={"player_id": p1["id"], "opponent_id": o2["id"], "attack_order": 1},
+        headers=leader_headers,
+    )
+    assert created.status_code == 201
+    aid = created.json()["id"]
+
+    mark_exec = client.patch(
+        f"/api/v1/assignments/{aid}",
+        json={"status": "executed"},
+        headers=leader_headers,
+    )
+    assert mark_exec.status_code == 200
+
+    reassign = client.patch(
+        f"/api/v1/assignments/{aid}",
+        json={"opponent_id": o1["id"]},
+        headers=leader_headers,
+    )
+    assert reassign.status_code == 422

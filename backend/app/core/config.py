@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     # AI Provider (strictly server-side)
     GEMINI_API_KEY: str = ""
-    GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_MODEL: str = "gemini-3.5-flash-lite"
     AI_TIMEOUT_SECONDS: int = Field(default=25, ge=5, le=120)
     AI_MAX_RETRIES: int = Field(default=2, ge=0, le=5)
 

@@ -99,7 +99,27 @@ export function Layout({
           </select>
         </div>
 
-        <nav className="flex-1 p-3 space-y-1" aria-label="Main navigation">
+        <nav
+          className="flex-1 p-3 space-y-1"
+          aria-label="Main navigation"
+          onKeyDown={(e) => {
+            const idx = NAV_ITEMS.findIndex((i) => i.id === activeTab);
+            if (idx === -1) return;
+            if (e.key === 'ArrowDown') {
+              e.preventDefault();
+              onSelectTab(NAV_ITEMS[(idx + 1) % NAV_ITEMS.length].id);
+            } else if (e.key === 'ArrowUp') {
+              e.preventDefault();
+              onSelectTab(NAV_ITEMS[(idx - 1 + NAV_ITEMS.length) % NAV_ITEMS.length].id);
+            } else if (e.key === 'Home') {
+              e.preventDefault();
+              onSelectTab(NAV_ITEMS[0].id);
+            } else if (e.key === 'End') {
+              e.preventDefault();
+              onSelectTab(NAV_ITEMS[NAV_ITEMS.length - 1].id);
+            }
+          }}
+        >
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = activeTab === item.id;
